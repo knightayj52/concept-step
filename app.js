@@ -1,7 +1,7 @@
 /* 개념 한 걸음 — app.js
    © 2026 영쌤클래스. 교육용으로 제작. 무단 복제·재배포 금지.
    데이터: data/standards.json (2022 개정 성취기준·성취수준), data/core_ideas.json (공통교육과정 핵심아이디어)
-   AI: 교사 본인의 Gemini API 키를 브라우저에 저장해 직접 호출 */
+   AI: 교사 본인의 Gemini 또는 Claude API 키를 브라우저에 저장해 직접 호출 */
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => Array.from(document.querySelectorAll(s));
@@ -203,23 +203,58 @@ function renderEvidence() {
 }
 function lowestLevelKey(std) { for (const k of ['E', 'D', 'C', 'B', 'A']) if (std[k]) return k; return 'C'; }
 
-/* ---------- Gemini ---------- */
-function getKey() { return localStorage.getItem('chg:key') || ''; }
+/* ---------- AI (Gemini / Claude) ---------- */
+/* 영쌤클래스 Claude 모델 표준 (2026-11-29) — 다른 앱에도 이 구획을 그대로 복사
+   · 브라우저에서 직접 호출하므로 anthropic-dangerous-direct-browser-access 헤더가 필요하다.
+   · 최신 Claude 모델은 temperature·top_p를 보내면 400으로 거절하므로 보내지 않는다.
+   · 생각(thinking)이 기본으로 켜져 있어 답이 여러 조각으로 온다 — type이 'text'인 조각만 이어 붙이고, max_tokens는 생각 분량까지 넉넉히 준다.
+   · 새 모델이 나오면 models만 갱신한다(첫 번째가 기본). */
+const CLAUDE = {
+  models: ['claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5-5'],
+  base: 'https://api.anthropic.com/v1/', version: '2023-06-01',
+  headers: key => ({ 'Content-Type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' }),
+};
+// 사용할 AI — 고르지 않았으면 Gemini. 키와 모델은 AI마다 따로 저장해 두고 바꿔 쓸 수 있다.
+const STORE = { gemini: { key: 'chg:key', model: 'chg:model' }, claude: { key: 'chg:claudeKey', model: 'chg:claudeModel' } };
+function getProvider() { return localStorage.getItem('chg:provider') === 'claude' ? 'claude' : 'gemini'; }
+function keyOf(p) { return localStorage.getItem(STORE[p].key) || ''; }
+function modelOf(p) { return localStorage.getItem(STORE[p].model) || (p === 'claude' ? CLAUDE.models[0] : DEFAULT_MODELS[0]); }
+function getKey() { return keyOf(getProvider()); }
 const DEFAULT_MODELS = ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.1-pro-preview', 'gemini-2.5-flash'];
-function getModel() {
-  return localStorage.getItem('chg:model') || DEFAULT_MODELS[0];
+function getModel() { return modelOf(getProvider()); }
+// 설정 창에서 지금 보고 있는 AI — 저장하기 전에는 실제 설정을 바꾸지 않는다.
+function dlgProvider() { return $('#selProvider').value === 'claude' ? 'claude' : 'gemini'; }
+function paintSettings(p) {
+  $('#selProvider').value = p; const c = p === 'claude';
+  $('#settingsTitle').textContent = c ? 'Claude API 키' : 'Gemini API 키';
+  $('#settingsDesc').innerHTML = c
+    ? '키는 이 브라우저에 저장되며, 생성 요청 시 키와 입력한 내용이 Anthropic Claude API로 전송됩니다. 학생 이름 등 개인 식별 정보는 입력하지 마세요. Claude는 무료 키가 없고 쓴 만큼 크레딧이 빠져나갑니다. <a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener">Claude Console에서 발급</a>받을 수 있습니다.'
+    : '키는 이 브라우저에 저장되며, 생성 요청 시 키와 입력한 내용이 Google Gemini API로 전송됩니다. 학생 이름 등 개인 식별 정보는 입력하지 마세요. <a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noopener">Google AI Studio에서 발급</a>받을 수 있습니다.';
+  $('#inpKey').placeholder = c ? 'sk-ant-…' : 'AIza…'; $('#inpKey').value = keyOf(p);
+  $('#inpModel').placeholder = c ? '예: claude-sonnet-5-5' : '예: gemini-3.8-flash'; $('#inpModel').value = '';
+  $('#modelNote').textContent = ''; fillModels(null, '');
 }
 function fillModels(list, note) {
-  const sel = $('#selModel'); const cur = getModel();
-  const items = uniq([...(list || []), ...(list && list.length ? [] : DEFAULT_MODELS), cur]);
+  const sel = $('#selModel'); const p = dlgProvider(), cur = modelOf(p), defaults = p === 'claude' ? CLAUDE.models : DEFAULT_MODELS;
+  const items = uniq([...(list || []), ...(list && list.length ? [] : defaults), cur]);
   fillSelect(sel, items);
   sel.value = list?.length && !list.includes(cur) ? list[0] : cur;
   if (note) $('#modelNote').textContent = note;
 }
 async function loadModels() {
-  const key = $('#inpKey').value.trim() || getKey();
+  const key = $('#inpKey').value.trim() || keyOf(dlgProvider());
   if (!key) { $('#modelNote').textContent = '키를 먼저 입력하세요.'; return; }
   $('#modelNote').textContent = '불러오는 중…';
+  if (dlgProvider() === 'claude') {
+    try {
+      const res = await fetch(CLAUDE.base + 'models?limit=100', { headers: CLAUDE.headers(key), signal: AbortSignal.timeout(20000) });
+      if (!res.ok) throw new Error(res.status);
+      const ids = ((await res.json()).data || []).map(m => m.id).filter(n => /^claude-/.test(n));
+      const names = [...CLAUDE.models.filter(m => ids.includes(m)), ...ids.filter(m => !CLAUDE.models.includes(m)).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))];
+      fillModels(names, `${names.length}개 모델을 찾았습니다.`);
+    } catch (e) { fillModels(null, '목록을 불러오지 못했습니다. 키를 확인하거나 추천 모델을 그대로 쓰세요.'); }
+    return;
+  }
   try {
     const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { headers: { 'x-goog-api-key': key }, signal: AbortSignal.timeout(20000) });
     if (!res.ok) throw new Error(res.status);
@@ -232,9 +267,45 @@ async function loadModels() {
     fillModels(names, `${names.length}개 모델을 찾았습니다.`);
   } catch (e) { fillModels(null, '목록을 불러오지 못했습니다. 키를 확인하거나 직접 입력하세요.'); }
 }
+function parseAiJson(text) {
+  const clean = String(text || '').replace(/^```json\s*|```\s*$/g, '').trim();
+  try { return JSON.parse(clean); }
+  catch (e) {
+    const m = clean.match(/\{[\s\S]*\}/);
+    if (m) return JSON.parse(m[0]);
+    throw new Error('AI 응답을 읽을 수 없습니다. 다시 시도하세요.');
+  }
+}
+// Claude로 같은 요청 — JSON 전용 모드 대신 지시문으로 JSON을 받는다. 한도(429)·혼잡(529·503)은 5초 뒤 한 번만 다시 시도한다.
+async function callClaude(prompt, key) {
+  const model = getModel();
+  const send = () => fetch(CLAUDE.base + 'messages', { method: 'POST', headers: CLAUDE.headers(key), signal: AbortSignal.timeout(180000),
+    body: JSON.stringify({ model, max_tokens: 20000, messages: [{ role: 'user', content: prompt + '\n\n응답은 JSON만 출력하세요. 코드블록(```)이나 설명 문장을 붙이지 마세요.' }] }) });
+  let res;
+  try {
+    res = await send();
+    if ([429, 529, 503].includes(res.status)) { const peek = await res.clone().text(); if (!/credit balance|billing/i.test(peek)) { await new Promise(r => setTimeout(r, 5000)); res = await send(); } }
+  } catch (e) {
+    throw new Error(e.name === 'TimeoutError' ? '3분 안에 응답이 오지 않았습니다. 현재 초안은 유지됩니다. 키 없이 연습 또는 직접 작성으로 계속할 수 있습니다.' : '연결하지 못했습니다. 네트워크를 확인하거나 키 없이 연습·직접 작성을 이용하세요.');
+  }
+  if (!res.ok) {
+    let raw = ''; try { raw = (await res.json()).error?.message || ''; } catch (_) { }
+    if (/credit balance|billing/i.test(raw)) throw new Error('Claude API 크레딧이 부족합니다. Claude Console(platform.claude.com)의 결제 화면에서 잔액을 확인하거나, 「API 키 설정」에서 Gemini로 바꿔 주세요. 현재 초안은 유지됩니다.');
+    let msg = `요청 실패 (${res.status})` + (raw ? ': ' + raw : '');
+    if (res.status === 401 || res.status === 403) msg += ' — Claude API 키가 맞는지 확인하세요.';
+    if (res.status === 404) msg += ' — 설정에서 이 키로 쓸 수 있는 모델 목록을 다시 불러와 선택하세요.';
+    if (res.status === 429) msg += ' — 사용 한도를 확인하세요. 키 없이 연습·직접 작성으로 계속할 수 있습니다.';
+    if (res.status === 529 || res.status >= 500) msg += ' — Claude 서버가 혼잡합니다. 잠시 뒤 다시 시도하세요.';
+    throw new Error(msg);
+  }
+  const data = await res.json();
+  if (data.stop_reason === 'max_tokens') throw new Error('응답이 길어 중간에 끝났습니다. 기존 초안은 유지됩니다. 개념 범위를 좁혀 다시 시도하세요.');
+  return parseAiJson((data.content || []).filter(b => b.type === 'text').map(b => b.text || '').join(''));
+}
 async function callGemini(prompt) {
   const key = getKey();
-  if (!key) { $('#dlgSettings').showModal(); throw new Error('API 키를 먼저 저장해 주세요.'); }
+  if (!key) { paintSettings(getProvider()); $('#dlgSettings').showModal(); throw new Error('API 키를 먼저 저장해 주세요.'); }
+  if (getProvider() === 'claude') return callClaude(prompt, key);
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(getModel())}:generateContent`;
   const body = {
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
@@ -257,13 +328,7 @@ async function callGemini(prompt) {
   const data = await res.json();
   if (data.candidates?.[0]?.finishReason === 'MAX_TOKENS') throw new Error('응답이 길어 중간에 끝났습니다. 기존 초안은 유지됩니다. 개념 범위를 좁혀 다시 시도하세요.');
   const text = data.candidates?.[0]?.content?.parts?.map(p => p.text).join('') || '';
-  const clean = text.replace(/^```json\s*|```\s*$/g, '').trim();
-  try { return JSON.parse(clean); }
-  catch (e) {
-    const m = clean.match(/\{[\s\S]*\}/);
-    if (m) return JSON.parse(m[0]);
-    throw new Error('AI 응답을 읽을 수 없습니다. 다시 시도하세요.');
-  }
+  return parseAiJson(text);
 }
 
 function curriculumBlock() {
@@ -773,13 +838,16 @@ async function init() {
   $('#btnHelp').addEventListener('click', () => $('#dlgHelp').showModal());
   $('#btnCloseHelp').addEventListener('click', () => $('#dlgHelp').close());
   // 설정
-  $('#btnSettings').addEventListener('click', () => { $('#inpKey').value = getKey(); fillModels(null, ''); $('#inpModel').value = ''; $('#dlgSettings').showModal(); });
+  $('#btnSettings').addEventListener('click', () => { paintSettings(getProvider()); $('#dlgSettings').showModal(); });
+  $('#selProvider').addEventListener('change', () => paintSettings(dlgProvider()));
   $('#btnModels').addEventListener('click', loadModels);
   $('#btnSaveKey').addEventListener('click', () => {
-    localStorage.setItem('chg:key', $('#inpKey').value.trim());
+    const p = dlgProvider();                       // 저장하면 창에서 고른 AI가 '사용할 AI'가 된다
+    localStorage.setItem(STORE[p].key, $('#inpKey').value.trim());
     const custom = $('#inpModel').value.trim();
-    localStorage.setItem('chg:model', custom || $('#selModel').value);
-    setStatus(`저장했습니다. 모델: ${getModel()}`);
+    localStorage.setItem(STORE[p].model, custom || $('#selModel').value);
+    localStorage.setItem('chg:provider', p);
+    setStatus(`저장했습니다. AI: ${p === 'claude' ? 'Claude' : 'Gemini'} · 모델: ${getModel()}`);
   });
   // 저장 목록
   $('#btnSaved').addEventListener('click', () => { renderSaved(); $('#dlgSaved').showModal(); });
